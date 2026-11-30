@@ -297,8 +297,9 @@ func WithInputSchema(s schema.Schema) Option {
 	return func(cfg *optionConfig) { cfg.inputSchema = s }
 }
 
-// WithOutputSchema stores the handler's output schema for future client type
-// generation. It does not validate or transform the handler's response.
+// WithOutputSchema stores the handler's output schema without validating or
+// transforming the response. [Engine.IntrospectSchema] exports this metadata
+// for public queries, mutations, and actions.
 func WithOutputSchema(s schema.Schema) Option {
 	return func(cfg *optionConfig) { cfg.outputSchema = s }
 }

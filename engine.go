@@ -775,6 +775,36 @@ func (e *Engine) EphemeralID() string {
 	return e.ephemeralID
 }
 
+// GetAuth returns the current authentication provider function.
+func (e *Engine) GetAuth() Auth {
+	return e.auth
+}
+
+// GetDB returns the underlying GORM database instance.
+func (e *Engine) GetDB() *gorm.DB {
+	return e.db
+}
+
+// GetQueries returns the current queries map.
+func (e *Engine) GetQueries() map[string]query {
+	return e.queries
+}
+
+// GetMutations returns the current mutations map.
+func (e *Engine) GetMutations() map[string]mutation {
+	return e.mutations
+}
+
+// GetGuards returns the current guards map.
+func (e *Engine) GetGuards() map[string]guard {
+	return e.guards
+}
+
+// GetCheckOrigin returns the current check origin function.
+func (e *Engine) GetCheckOrigin() func(r *http.Request) bool {
+	return e.websocketHelper.CheckOrigin
+}
+
 // ErrEngineClosed is returned by [SchedulerCtx.RunAfter] once [Engine.Close]
 // has been called, and by [Engine.SetStorage] if it is called after close.
 var ErrEngineClosed = errors.New("tether: engine is closed")
