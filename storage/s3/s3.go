@@ -5,13 +5,17 @@ package s3
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 )
 
 // Config configures a [Storage].
@@ -107,6 +111,22 @@ func downloadPresignTTL(expiresAt time.Time, ok bool, now time.Time) time.Durati
 		expiresAt = now.Add(15 * time.Minute)
 	}
 	return expiresAt.Add(time.Minute).Sub(now)
+}
+
+// OpenFile returns the body of the object fileID.
+func (s *Storage) OpenFile(ctx context.Context, fileID string) (io.ReadCloser, error) {
+	out, err := s.client.GetObject(ctx, &s3.GetObjectInput{
+		Bucket: aws.String(s.bucket),
+		Key:    aws.String(fileID),
+	})
+	if err != nil {
+		var missing *types.NoSuchKey
+		if errors.As(err, &missing) {
+			return nil, fmt.Errorf("%w: %w", os.ErrNotExist, err)
+		}
+		return nil, err
+	}
+	return out.Body, nil
 }
 
 // Delete removes the object fileID.

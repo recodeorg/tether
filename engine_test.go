@@ -3313,7 +3313,7 @@ func TestAuthFrameDoesNotLeakToken(t *testing.T) {
 	}
 	t.Cleanup(e.Profiler().Stop)
 
-	srv := httptest.NewServer(http.HandlerFunc(e.Handle))
+	srv := httptest.NewServer(http.HandlerFunc(e.Handler))
 	t.Cleanup(srv.Close)
 	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/"
 
@@ -4946,6 +4946,75 @@ func TestPutFileHonorsPublicDefault(t *testing.T) {
 	}
 }
 
+func TestGetFile(t *testing.T) {
+	e := newTestEngine(t)
+	store, err := local.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("create local storage: %v", err)
+	}
+	if err := e.SetStorage(store, ""); err != nil {
+		t.Fatalf("set storage: %v", err)
+	}
+
+	e.RegisterMutation("roundTrip", func(ctx *MutationCtx) (any, error) {
+		fileID, err := ctx.Storage.PutFile("text/plain", strings.NewReader("round-trip"))
+		if err != nil {
+			return nil, err
+		}
+		data, mimeType, err := ctx.Storage.GetFile(fileID)
+		if err != nil {
+			return nil, err
+		}
+		defer data.Close()
+		body, err := io.ReadAll(data)
+		if err != nil {
+			return nil, err
+		}
+		return []string{fileID, mimeType, string(body)}, nil
+	}, Internal())
+	got, err := e.ExecuteMutation("roundTrip", nil)
+	if err != nil {
+		t.Fatalf("GetFile in mutation: %v", err)
+	}
+	parts := got.([]string)
+	if parts[1] != "text/plain" || parts[2] != "round-trip" {
+		t.Fatalf("GetFile = %q, %q; want text/plain, round-trip", parts[1], parts[2])
+	}
+	fileID := parts[0]
+
+	e.RegisterQuery("read", func(ctx *QueryCtx) (any, error) {
+		data, _, err := ctx.Storage.GetFile(fileID)
+		if err != nil {
+			return nil, err
+		}
+		defer data.Close()
+		body, err := io.ReadAll(data)
+		return string(body), err
+	})
+	queried, err := e.ExecuteQuery("read", nil)
+	if err != nil || queried != "round-trip" {
+		t.Fatalf("GetFile in query = %v, %v", queried, err)
+	}
+
+	upload, err := e.getUploadURL()
+	if err != nil {
+		t.Fatalf("getUploadURL: %v", err)
+	}
+	if _, _, err := e.getFile(upload.FileID); err == nil {
+		t.Fatal("GetFile of pending upload returned nil error")
+	}
+	if _, _, err := e.getFile("missing"); err == nil {
+		t.Fatal("GetFile of missing file returned nil error")
+	}
+}
+
+func TestGetFileRequiresStorage(t *testing.T) {
+	e := newTestEngine(t)
+	if _, _, err := e.getFile("anything"); err == nil || err.Error() != "storage not configured" {
+		t.Fatalf("GetFile error = %v, want storage not configured", err)
+	}
+}
+
 func TestPutFileRequiresStorage(t *testing.T) {
 	e := newTestEngine(t)
 	e.RegisterMutation("save", func(ctx *MutationCtx) (any, error) {
@@ -6097,7 +6166,7 @@ func TestConcurrentWebsocketClientsEndToEnd(t *testing.T) {
 		return msg, nil
 	})
 
-	srv := httptest.NewServer(http.HandlerFunc(e.Handle))
+	srv := httptest.NewServer(http.HandlerFunc(e.Handler))
 	t.Cleanup(srv.Close)
 	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/"
 
@@ -6806,7 +6875,7 @@ func TestConcurrentWebsocketAuthGetIdentityEndToEnd(t *testing.T) {
 		t.Fatalf("seed room members: %v", err)
 	}
 
-	srv := httptest.NewServer(http.HandlerFunc(e.Handle))
+	srv := httptest.NewServer(http.HandlerFunc(e.Handler))
 	t.Cleanup(srv.Close)
 	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/"
 
@@ -7061,7 +7130,7 @@ func TestConcurrentWebsocketAuthGuardsEndToEnd(t *testing.T) {
 		t.Fatalf("seed room members: %v", err)
 	}
 
-	srv := httptest.NewServer(http.HandlerFunc(e.Handle))
+	srv := httptest.NewServer(http.HandlerFunc(e.Handler))
 	t.Cleanup(srv.Close)
 	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/"
 

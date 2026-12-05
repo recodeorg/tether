@@ -7,6 +7,8 @@
 - `Engine.HTTPAction` accepts optional `ActionOption` values. None are defined yet; the parameter is reserved so options can be added without changing the signature
 - `WithInputSchema` and `WithOutputSchema` options for `RegisterQuery`, `RegisterMutation`, and `Engine.HTTPAction`. Input schemas validate and normalize incoming params (and JSON request bodies for HTTP actions, while preserving `r.Body` for handlers) before the handler runs; output schemas are stored for introspection and client-side type generation
 - `Engine.IntrospectSchema` returns a JSON Schema (draft 2020-12) document describing public queries, mutations, and HTTP actions that have configured input or output schemas
+- `StorageCtx.GetFile` returns a stored file's contents and MIME type to server code, the reverse of `PutFile`. Available in queries, mutations, and HTTP actions. Only active files are found
+- `storage.FileReader` is an optional adapter interface with `OpenFile`, required by `GetFile`. The built-in `local` and `s3` adapters implement it; custom adapters that do not return an error from `GetFile`
 - Engine getters: `Engine.GetAuth`, `Engine.GetDB`, `Engine.GetQueries`, `Engine.GetMutations`, `Engine.GetGuards`, and `Engine.GetCheckOrigin`
 
 ## [1.4.0] - 2026-10-09
