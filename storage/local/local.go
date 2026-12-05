@@ -67,6 +67,15 @@ func (l *Storage) ServeFile(fileID string, w http.ResponseWriter, r *http.Reques
 	return nil
 }
 
+// OpenFile opens the file fileID for reading.
+func (l *Storage) OpenFile(ctx context.Context, fileID string) (io.ReadCloser, error) {
+	path, err := l.safePath(fileID)
+	if err != nil {
+		return nil, err
+	}
+	return os.Open(path)
+}
+
 // Delete removes the file fileID.
 func (l *Storage) Delete(ctx context.Context, fileID string) error {
 	path, err := l.safePath(fileID)

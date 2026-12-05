@@ -106,6 +106,17 @@ type StorageCtx struct {
 	// Returns an error if storage is not configured. Not available in queries.
 	PutFile func(contentType string, data io.Reader, opts ...storage.UploadOption) (string, error)
 
+	// GetFile opens the contents of the file fileID and returns them with
+	// the file's MIME type. The caller must close the reader. Like
+	// GetDownloadURL, it does not check that the caller may read the file,
+	// so authorize the caller first. Files whose upload has not finished are
+	// not found.
+	//
+	// Returns an error if storage is not configured, if the file does not
+	// exist, or if the adapter does not implement [storage.FileReader]. The
+	// built-in local and s3 adapters do.
+	GetFile func(fileID string) (io.ReadCloser, string, error)
+
 	// RunAfterUpload runs mutationName once the client finishes uploading
 	// fileID. fileID comes from [StorageCtx.GetUploadURL]. The mutation runs
 	// in the background after the file is stored and marked active, so the

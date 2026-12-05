@@ -5,6 +5,7 @@ package storage
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"time"
 )
@@ -153,4 +154,14 @@ type StorageAdapter interface {
 	// Name identifies the adapter, such as "tether/storage/s3". It is saved
 	// with each file so files can be traced to the backend that holds them.
 	Name() string
+}
+
+// FileReader is implemented by adapters that can return a file's contents
+// to server code. StorageCtx.GetFile requires it. The built-in local and s3
+// adapters implement it.
+type FileReader interface {
+	// OpenFile returns the contents of the file fileID. The caller closes
+	// the reader. If the file does not exist, it should return an error
+	// wrapping os.ErrNotExist.
+	OpenFile(ctx context.Context, fileID string) (io.ReadCloser, error)
 }

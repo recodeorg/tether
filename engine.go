@@ -14,7 +14,7 @@
 //	engine.CreateTable(&Message{})
 //	engine.RegisterQuery("getMessages", getMessages)
 //	engine.RegisterMutation("sendMessage", sendMessage)
-//	http.HandleFunc("/tether", engine.Handle)
+//	http.HandleFunc("/tether", engine.Handler)
 //
 // Queries depend automatically on the primary keys of the rows they load.
 // Use [QueryCtx.TrackCollection] or [QueryCtx.TrackTable] to also pick up
@@ -113,7 +113,7 @@ type TetherUploadHook struct {
 }
 
 // Engine is a Tether server. Create one with [NewEngine], register tables,
-// guards, queries and mutations, then mount [Engine.Handle] (and
+// guards, queries and mutations, then mount [Engine.Handler] (and
 // [Engine.StorageHandler] if file storage is used) on an HTTP server.
 //
 // The Register*, Set*, CreateTable and SetStorage methods are not safe for
@@ -1942,6 +1942,7 @@ func (e *Engine) HTTPAction(fn func(ctx *ActionCtx, w http.ResponseWriter, r *ht
 				GetDownloadURL: e.getDownloadURL,
 				DeleteFile:     e.deleteFile,
 				PutFile:        e.putFile,
+				GetFile:        e.getFile,
 				RunAfterUpload: e.runAfterUpload,
 			},
 			Profiler: e.Profiler(),
@@ -1974,14 +1975,14 @@ func (e *Engine) CreateTable(schema interface{}) error {
 	return nil
 }
 
-// Handle upgrades the request to a WebSocket connection speaking the Tether
+// Handler upgrades the request to a WebSocket connection speaking the Tether
 // client protocol. Mount it at the path the client libraries connect to.
 // Every JSON object frame sent on that connection includes protocol_version.
 //
 // By default only same-origin browser connections are accepted; use
 // [Engine.SetAllowedOrigins] or [Engine.SetCheckOrigin] to allow others.
 // A client frame larger than 8 KB closes the connection.
-func (e *Engine) Handle(w http.ResponseWriter, r *http.Request) {
+func (e *Engine) Handler(w http.ResponseWriter, r *http.Request) {
 	reactivity.Handle(w, r, e.onReceiveMessage, e.tracker, e.websocketHelper) // wraps the raw websocket connection with the engine handler
 }
 
@@ -2019,7 +2020,7 @@ func extractMetadataHeaders(r *http.Request) map[string]string {
 // stored file's id, size, type, and visibility. That mutation runs in the
 // background after the file is stored. Its error is logged and is not
 // returned to the client. The upload still succeeds when the mutation fails.
-// Browser requests are subject to the same origin policy as [Engine.Handle],
+// Browser requests are subject to the same origin policy as [Engine.Handler],
 // and allowed origins receive the CORS headers they need. Responses vary on
 // Origin even when the request omits it, so a cached media load of the same
 // URL cannot satisfy a later cross-origin fetch. Responds with 501
@@ -2602,6 +2603,7 @@ func (e *Engine) runQuery(query string, params map[string]interface{}, subscript
 		PutFile: func(contentType string, data io.Reader, opts ...storage.UploadOption) (string, error) {
 			return "", e.denyCapability()
 		},
+		GetFile: e.getFile,
 		RunAfterUpload: func(fileID string, mutationName string, params map[string]interface{}) error {
 			return e.denyCapability()
 		},
@@ -2748,6 +2750,7 @@ func (e *Engine) ExecuteQuery(name string, params map[string]interface{}) (any, 
 			PutFile: func(contentType string, data io.Reader, opts ...storage.UploadOption) (string, error) {
 				return "", e.denyCapability()
 			},
+			GetFile: e.getFile,
 			RunAfterUpload: func(fileID string, mutationName string, params map[string]interface{}) error {
 				return e.denyCapability()
 			},
@@ -2830,6 +2833,25 @@ func (e *Engine) putFile(contentType string, data io.Reader, opts ...storage.Upl
 	return fileID, nil
 }
 
+func (e *Engine) getFile(fileID string) (io.ReadCloser, string, error) {
+	if e.storage == nil {
+		return nil, "", fmt.Errorf("storage not configured")
+	}
+	reader, ok := e.storage.(storage.FileReader)
+	if !ok {
+		return nil, "", fmt.Errorf("storage adapter %s does not support reading files", e.storage.Name())
+	}
+	var record TetherStorage
+	if err := e.db.Where("id = ? AND status = 'active'", fileID).First(&record).Error; err != nil {
+		return nil, "", err
+	}
+	data, err := reader.OpenFile(e.ctx, record.ID)
+	if err != nil {
+		return nil, "", fmt.Errorf("failed to open file: %w", err)
+	}
+	return data, record.MimeType, nil
+}
+
 func (e *Engine) executeMutationInternal(mutation string, params map[string]interface{}) (interface{}, error) {
 	if _, exists := e.mutations[mutation]; !exists {
 		return nil, fmt.Errorf("mutation not found")
@@ -2843,6 +2865,7 @@ func (e *Engine) executeMutationInternal(mutation string, params map[string]inte
 		GetDownloadURL: e.getDownloadURL,
 		DeleteFile:     e.deleteFile,
 		PutFile:        e.putFile,
+		GetFile:        e.getFile,
 		RunAfterUpload: e.runAfterUpload,
 	}, Auth: authCtx, Params: params, Profiler: e.Profiler(), Scheduler: &SchedulerCtx{
 		RunAfter: func(duration time.Duration, functionName string, params map[string]interface{}) (string, error) {
@@ -2928,6 +2951,7 @@ func (e *Engine) executeMutation(mutation string, params map[string]interface{},
 		GetDownloadURL: e.getDownloadURL,
 		DeleteFile:     e.deleteFile,
 		PutFile:        e.putFile,
+		GetFile:        e.getFile,
 		RunAfterUpload: e.runAfterUpload,
 	}, Auth: authCtx, Params: params, Scheduler: &SchedulerCtx{
 		RunAfter: func(duration time.Duration, functionName string, params map[string]interface{}) (string, error) {
