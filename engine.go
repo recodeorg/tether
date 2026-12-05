@@ -1093,18 +1093,17 @@ func (e *Engine) cleanStorage(now time.Time) {
 	var expiredTokens []TetherDownloadToken
 	if err := e.db.Where("expires_at < ?", now).Find(&expiredTokens).Error; err != nil {
 		slog.Error("Failed to find expired download tokens", "error", err)
-		return
+	} else if len(expiredTokens) > 0 {
+		tokenIDs := make([]string, 0, len(expiredTokens))
+		for _, token := range expiredTokens {
+			tokenIDs = append(tokenIDs, fmt.Sprintf("~storage_token:%s", token.Token))
+		}
+		if err := e.db.Delete(&expiredTokens).Error; err != nil {
+			slog.Error("Failed to delete expired download tokens", "error", err)
+		} else {
+			e.invalidateTags(tokenIDs, e.ephemeralID, "storage_token_expired")
+		}
 	}
-	tokenIDs := make([]string, 0, len(expiredTokens))
-	for _, token := range expiredTokens {
-		tokenIDs = append(tokenIDs, fmt.Sprintf("~storage_token:%s", token.Token))
-	}
-	if err := e.db.Delete(&expiredTokens).Error; err != nil {
-		slog.Error("Failed to delete expired download tokens", "error", err)
-		return
-	}
-
-	e.invalidateTags(tokenIDs, e.ephemeralID, "storage_token_expired")
 
 	var abandonedFiles []TetherStorage
 	e.db.Where("status IN ? AND expires_at < ?", []string{"pending", "uploading"}, now).Find(&abandonedFiles)
@@ -2088,7 +2087,7 @@ func (e *Engine) StorageHandler(w http.ResponseWriter, r *http.Request) {
 		record.FileSize = r.ContentLength
 		record.Adapter = e.storage.Name()
 		var hooks []TetherUploadHook
-		if err := e.db.Where("file_id = ?", record.ID).Find(&hooks).Error; err == nil {
+		if err := e.db.Where("file_id = ?", record.ID).Find(&hooks).Error; err == nil && len(hooks) > 0 {
 			for _, hook := range hooks {
 				params := map[string]interface{}{}
 				if err := json.Unmarshal([]byte(hook.ParamsJSON), &params); err != nil {

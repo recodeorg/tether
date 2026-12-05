@@ -11,6 +11,9 @@
 - `storage.FileReader` is an optional adapter interface with `OpenFile`, required by `GetFile`. The built-in `local` and `s3` adapters implement it; custom adapters that do not return an error from `GetFile`
 - Engine getters: `Engine.GetAuth`, `Engine.GetDB`, `Engine.GetQueries`, `Engine.GetMutations`, `Engine.GetGuards`, and `Engine.GetCheckOrigin`
 
+### Fixed
+- A minor bug where `cleanStorage` and `StorageHandler` would log SQL lookup errors when there were no download tokens or post-upload hooks to delete/run. This case is now handled gracefully.
+
 ## [1.4.0] - 2026-10-09
 
 ### Added

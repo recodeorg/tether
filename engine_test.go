@@ -5536,6 +5536,62 @@ func TestCleanStorage(t *testing.T) {
 	}
 }
 
+func TestCleanStorageWithoutExpiredDownloadTokens(t *testing.T) {
+	e := newTestEngine(t)
+	store, err := local.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("create local storage: %v", err)
+	}
+	if err := e.SetStorage(store, ""); err != nil {
+		t.Fatalf("set storage: %v", err)
+	}
+
+	now := time.Date(2026, 12, 5, 11, 25, 49, 0, time.UTC)
+	if err := e.db.Create(&TetherStorage{
+		ID:        "expired-pending",
+		Token:     "expired-pending-token",
+		Status:    "pending",
+		ExpiresAt: now.Add(-time.Hour),
+		CreatedAt: now.Add(-2 * time.Hour),
+	}).Error; err != nil {
+		t.Fatalf("create expired pending upload: %v", err)
+	}
+	if err := e.db.Create(&TetherDownloadToken{
+		Token:     "live-download",
+		FileID:    "active-file",
+		ExpiresAt: now.Add(time.Hour),
+	}).Error; err != nil {
+		t.Fatalf("create live download token: %v", err)
+	}
+
+	var logBuf bytes.Buffer
+	prevLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prevLogger) })
+
+	e.cleanStorage(now)
+
+	if logBuf.Len() > 0 {
+		t.Errorf("cleanStorage logged unexpectedly: %s", logBuf.String())
+	}
+
+	var abandonedCount int64
+	if err := e.db.Model(&TetherStorage{}).Where("id = ?", "expired-pending").Count(&abandonedCount).Error; err != nil {
+		t.Fatalf("count abandoned upload: %v", err)
+	}
+	if abandonedCount != 0 {
+		t.Errorf("abandoned upload rows = %d, want 0", abandonedCount)
+	}
+
+	var liveCount int64
+	if err := e.db.Model(&TetherDownloadToken{}).Where("token = ?", "live-download").Count(&liveCount).Error; err != nil {
+		t.Fatalf("count live token: %v", err)
+	}
+	if liveCount != 1 {
+		t.Errorf("live download tokens = %d, want 1", liveCount)
+	}
+}
+
 func TestGetDownloadURLRequiresStorage(t *testing.T) {
 	e := newTestEngine(t)
 	if _, err := e.getDownloadURL("missing"); err == nil {
