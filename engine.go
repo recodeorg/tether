@@ -1090,18 +1090,27 @@ func storageKindPrefix(base, kind string) string {
 // remains usable. Object bytes are deleted before that metadata.
 // A missing object is fine; any other delete error keeps the row for retry.
 func (e *Engine) cleanStorage(now time.Time) {
-	var expiredTokens []TetherDownloadToken
-	if err := e.db.Where("expires_at < ?", now).Find(&expiredTokens).Error; err != nil {
-		slog.Error("Failed to find expired download tokens", "error", err)
-	} else if len(expiredTokens) > 0 {
+	const cleanupBatchSize = 500
+	for {
+		var expiredTokens []TetherDownloadToken
+		if err := e.db.Where("expires_at < ?", now).Limit(cleanupBatchSize).Find(&expiredTokens).Error; err != nil {
+			slog.Error("Failed to find expired download tokens", "error", err)
+			break
+		}
+		if len(expiredTokens) == 0 {
+			break
+		}
 		tokenIDs := make([]string, 0, len(expiredTokens))
 		for _, token := range expiredTokens {
 			tokenIDs = append(tokenIDs, fmt.Sprintf("~storage_token:%s", token.Token))
 		}
 		if err := e.db.Delete(&expiredTokens).Error; err != nil {
 			slog.Error("Failed to delete expired download tokens", "error", err)
-		} else {
-			e.invalidateTags(tokenIDs, e.ephemeralID, "storage_token_expired")
+			break
+		}
+		e.invalidateTags(tokenIDs, e.ephemeralID, "storage_token_expired")
+		if len(expiredTokens) < cleanupBatchSize {
+			break
 		}
 	}
 
@@ -1117,11 +1126,11 @@ func (e *Engine) cleanStorage(now time.Time) {
 		}
 		ids = append(ids, file.ID)
 	}
-	if len(ids) == 0 {
-		return
+	for i := 0; i < len(ids); i += cleanupBatchSize {
+		batch := ids[i:min(i+cleanupBatchSize, len(ids))]
+		e.db.Where("id IN ?", batch).Delete(&TetherStorage{})
+		e.db.Where("file_id IN ?", batch).Delete(&TetherUploadHook{})
 	}
-	e.db.Where("id IN ?", ids).Delete(&TetherStorage{})
-	e.db.Where("file_id IN ?", ids).Delete(&TetherUploadHook{})
 }
 
 func (e *Engine) pollScheduledTasks() {
@@ -1306,6 +1315,11 @@ func hasTrackedFields(tx *gorm.DB) bool {
 	return false
 }
 
+const (
+	snapshotPKBatchSize           = 500
+	snapshotCompositePKMaxOrTerms = 200
+)
+
 // snapshotOldTrackedTags loads the rows about to be updated or deleted and
 // stashes their primary-key and tracked-field tags on the statement. GORM does
 // not expose a before-image, so this extra SELECT (same transaction, hooks
@@ -1322,24 +1336,28 @@ func snapshotOldTrackedTags(tx *gorm.DB) {
 		return
 	}
 
-	dest := tx.Statement.Schema.MakeSlice().Interface()
-	q := tx.Session(&gorm.Session{
-		NewDB:       true,
-		SkipHooks:   true,
-		Initialized: true,
-		Context:     context.Background(),
-	}).Model(reflect.New(tx.Statement.Schema.ModelType).Interface())
-	if tx.Statement.Table != "" {
-		q = q.Table(tx.Statement.Table)
+	whereClause, hasWhere := tx.Statement.Clauses["WHERE"]
+	hasWhere = hasWhere && whereClause.Expression != nil
+	pkBatches := primaryKeyIdentityBatches(tx)
+	if !hasWhere && len(pkBatches) == 0 {
+		return
 	}
-	q.Statement.Unscoped = tx.Statement.Unscoped
 
-	if !restrictToUpdatingRows(tx, q) {
-		return
-	}
-	if err := q.Find(dest).Error; err != nil {
-		slog.Debug("tether: failed to snapshot rows before update", "error", err)
-		return
+	newQuery := func() *gorm.DB {
+		q := tx.Session(&gorm.Session{
+			NewDB:       true,
+			SkipHooks:   true,
+			Initialized: true,
+			Context:     context.Background(),
+		}).Model(reflect.New(tx.Statement.Schema.ModelType).Interface())
+		if tx.Statement.Table != "" {
+			q = q.Table(tx.Statement.Table)
+		}
+		q.Statement.Unscoped = tx.Statement.Unscoped
+		if hasWhere {
+			q.Statement.AddClause(clause.Where{Exprs: []clause.Expression{whereClause.Expression}})
+		}
+		return q
 	}
 
 	seen := make(map[string]struct{})
@@ -1351,38 +1369,52 @@ func snapshotOldTrackedTags(tx *gorm.DB) {
 		seen[tag] = struct{}{}
 		tags = append(tags, tag)
 	}
-	slice := reflect.Indirect(reflect.ValueOf(dest))
-	for i := 0; i < slice.Len(); i++ {
-		appendRecordTags(tx, reflect.Indirect(slice.Index(i)), add)
+
+	runQuery := func(q *gorm.DB) bool {
+		dest := tx.Statement.Schema.MakeSlice().Interface()
+		if err := q.Find(dest).Error; err != nil {
+			slog.Debug("tether: failed to snapshot rows before update", "error", err)
+			return false
+		}
+		slice := reflect.Indirect(reflect.ValueOf(dest))
+		for i := 0; i < slice.Len(); i++ {
+			appendRecordTags(tx, reflect.Indirect(slice.Index(i)), add)
+		}
+		return true
 	}
+
+	if len(pkBatches) == 0 {
+		if !runQuery(newQuery()) {
+			return
+		}
+	} else {
+		for _, pkExpr := range pkBatches {
+			q := newQuery()
+			q.Statement.AddClause(clause.Where{Exprs: []clause.Expression{pkExpr}})
+			if !runQuery(q) {
+				return
+			}
+		}
+	}
+
 	if len(tags) > 0 {
 		tx.InstanceSet(oldTrackedTagsKey, tags)
 	}
 }
 
-// restrictToUpdatingRows copies the write's WHERE and/or primary keys onto q.
-// Save() and Delete(model) do not attach the primary key to WHERE until GORM's
-// own callback, so we also read primary keys from Dest and Model. Returns
-// false if we cannot identify rows without scanning the whole table.
-func restrictToUpdatingRows(updateTx, queryTx *gorm.DB) bool {
-	identified := false
-	if where, ok := updateTx.Statement.Clauses["WHERE"]; ok && where.Expression != nil {
-		queryTx.Statement.AddClause(clause.Where{Exprs: []clause.Expression{where.Expression}})
-		identified = true
-	}
-	if addPrimaryKeyIdentity(updateTx, queryTx) {
-		identified = true
-	}
-	return identified
-}
-
-func addPrimaryKeyIdentity(updateTx, queryTx *gorm.DB) bool {
+// primaryKeyIdentityBatches builds chunked WHERE expressions matching the
+// primary keys carried on Dest and Model (Save() and Delete(model) do not
+// attach primary keys to WHERE until GORM's own callback). Single-column
+// primary keys use IN (...) instead of chained ORs to avoid SQLite's
+// expression-tree depth limit, and batches are capped so large slice writes do
+// not exceed database bind-parameter limits.
+func primaryKeyIdentityBatches(updateTx *gorm.DB) []clause.Expression {
 	if updateTx.Statement.Schema == nil {
-		return false
+		return nil
 	}
 	pks := updateTx.Statement.Schema.PrimaryFields
 	if len(pks) == 0 {
-		return false
+		return nil
 	}
 
 	var items []reflect.Value
@@ -1405,6 +1437,34 @@ func addPrimaryKeyIdentity(updateTx, queryTx *gorm.DB) bool {
 		collectStructItems(updateTx.Statement.Model)
 	}
 
+	if len(pks) == 1 {
+		field := pks[0]
+		var values []interface{}
+		for _, item := range items {
+			if item.Kind() != reflect.Struct {
+				continue
+			}
+			pkVal, isZero := field.ValueOf(updateTx.Statement.Context, item)
+			if isZero {
+				continue
+			}
+			values = append(values, pkVal)
+		}
+		if len(values) == 0 {
+			return nil
+		}
+		batches := make([]clause.Expression, 0, (len(values)+snapshotPKBatchSize-1)/snapshotPKBatchSize)
+		for i := 0; i < len(values); i += snapshotPKBatchSize {
+			chunk := values[i:min(i+snapshotPKBatchSize, len(values))]
+			if len(chunk) == 1 {
+				batches = append(batches, clause.Eq{Column: field.DBName, Value: chunk[0]})
+			} else {
+				batches = append(batches, clause.IN{Column: field.DBName, Values: chunk})
+			}
+		}
+		return batches
+	}
+
 	var groups []clause.Expression
 	for _, item := range items {
 		if item.Kind() != reflect.Struct {
@@ -1423,21 +1483,26 @@ func addPrimaryKeyIdentity(updateTx, queryTx *gorm.DB) bool {
 		if !complete || len(eqs) == 0 {
 			continue
 		}
-		if len(eqs) == 1 {
-			groups = append(groups, eqs[0])
-		} else {
-			groups = append(groups, clause.And(eqs...))
-		}
+		groups = append(groups, clause.And(eqs...))
 	}
 	if len(groups) == 0 {
-		return false
+		return nil
 	}
-	if len(groups) == 1 {
-		queryTx.Statement.AddClause(clause.Where{Exprs: groups})
-	} else {
-		queryTx.Statement.AddClause(clause.Where{Exprs: []clause.Expression{clause.Or(groups...)}})
+
+	batchSize := min(snapshotCompositePKMaxOrTerms, snapshotPKBatchSize/len(pks))
+	if batchSize < 1 {
+		batchSize = 1
 	}
-	return true
+	batches := make([]clause.Expression, 0, (len(groups)+batchSize-1)/batchSize)
+	for i := 0; i < len(groups); i += batchSize {
+		chunk := groups[i:min(i+batchSize, len(groups))]
+		if len(chunk) == 1 {
+			batches = append(batches, chunk[0])
+		} else {
+			batches = append(batches, clause.Or(chunk...))
+		}
+	}
+	return batches
 }
 
 func appendRecordTags(tx *gorm.DB, item reflect.Value, add func(string)) {

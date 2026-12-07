@@ -1199,6 +1199,133 @@ func TestBatchDeleteByIDsInvalidatesCollectionCount(t *testing.T) {
 	}
 }
 
+func TestLargeSliceDeleteSnapshotsTrackedTagsAcrossBatches(t *testing.T) {
+	t.Run("single primary key", func(t *testing.T) {
+		e := newTestEngine(t)
+		client := trackClient(t, e)
+
+		const total = 1200
+		msgs := make([]testMessage, total)
+		for i := range msgs {
+			room := "bulk"
+			if i == total-1 {
+				room = "tail-room"
+			}
+			msgs[i] = testMessage{Body: fmt.Sprintf("m-%d", i), RoomID: room}
+		}
+		if err := e.db.CreateInBatches(&msgs, 250).Error; err != nil {
+			t.Fatalf("seed CreateInBatches: %v", err)
+		}
+
+		var runs atomic.Int64
+		e.RegisterQuery("countTailRoom", func(ctx *QueryCtx) (any, error) {
+			runs.Add(1)
+			ctx.TrackCollection("messages", "room_id", "tail-room")
+			var n int64
+			if err := ctx.DB.Model(&testMessage{}).Where("room_id = ?", "tail-room").Count(&n).Error; err != nil {
+				return map[string]interface{}{"error": err.Error()}, nil
+			}
+			return n, nil
+		})
+		subscribe(t, e, client, "countTailRoom", "tail", nil)
+		drain(client)
+
+		// Delete structs carrying only their primary keys (RoomID zero) so
+		// invalidating "tail-room" requires snapshotOldTrackedTags to load the
+		// row from the last PK batch.
+		stubs := make([]testMessage, total)
+		for i := range msgs {
+			stubs[i] = testMessage{ID: msgs[i].ID}
+		}
+
+		var logBuf bytes.Buffer
+		prevLogger := slog.Default()
+		slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+		t.Cleanup(func() { slog.SetDefault(prevLogger) })
+
+		if err := e.db.Delete(&stubs).Error; err != nil {
+			t.Fatalf("Delete large slice: %v", err)
+		}
+		if strings.Contains(logBuf.String(), "failed to snapshot") {
+			t.Errorf("snapshotOldTrackedTags failed: %s", logBuf.String())
+		}
+		if got := runs.Load(); got != 2 {
+			t.Errorf("collection count runs after large slice Delete = %d, want 2", got)
+		}
+		data, n := lastQueryData(t, client)
+		if n != 1 || data != float64(0) {
+			t.Errorf("count push after large slice Delete = %v (%d messages), want one push of 0", data, n)
+		}
+	})
+
+	t.Run("composite primary key", func(t *testing.T) {
+		e := newTestEngine(t)
+		type compositeTrackedRow struct {
+			TenantID string `gorm:"primaryKey"`
+			ItemID   string `gorm:"primaryKey"`
+			GroupID  string `tether:"track"`
+		}
+		if err := e.CreateTable([]compositeTrackedRow{}); err != nil {
+			t.Fatalf("CreateTable: %v", err)
+		}
+
+		client := trackClient(t, e)
+		const total = 600
+		rows := make([]compositeTrackedRow, total)
+		for i := range rows {
+			group := "g-bulk"
+			if i == total-1 {
+				group = "g-tail"
+			}
+			rows[i] = compositeTrackedRow{
+				TenantID: "t1",
+				ItemID:   fmt.Sprintf("item-%04d", i),
+				GroupID:  group,
+			}
+		}
+		if err := e.db.CreateInBatches(&rows, 200).Error; err != nil {
+			t.Fatalf("seed CreateInBatches: %v", err)
+		}
+
+		var runs atomic.Int64
+		e.RegisterQuery("countTailGroup", func(ctx *QueryCtx) (any, error) {
+			runs.Add(1)
+			ctx.TrackCollection("composite_tracked_rows", "group_id", "g-tail")
+			var n int64
+			if err := ctx.DB.Model(&compositeTrackedRow{}).Where("group_id = ?", "g-tail").Count(&n).Error; err != nil {
+				return map[string]interface{}{"error": err.Error()}, nil
+			}
+			return n, nil
+		})
+		subscribe(t, e, client, "countTailGroup", "tail", nil)
+		drain(client)
+
+		stubs := make([]compositeTrackedRow, total)
+		for i := range rows {
+			stubs[i] = compositeTrackedRow{TenantID: rows[i].TenantID, ItemID: rows[i].ItemID}
+		}
+
+		var logBuf bytes.Buffer
+		prevLogger := slog.Default()
+		slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+		t.Cleanup(func() { slog.SetDefault(prevLogger) })
+
+		if err := e.db.Delete(&stubs).Error; err != nil {
+			t.Fatalf("Delete composite slice: %v", err)
+		}
+		if strings.Contains(logBuf.String(), "failed to snapshot") {
+			t.Errorf("snapshotOldTrackedTags failed: %s", logBuf.String())
+		}
+		if got := runs.Load(); got != 2 {
+			t.Errorf("collection count runs after composite slice Delete = %d, want 2", got)
+		}
+		data, n := lastQueryData(t, client)
+		if n != 1 || data != float64(0) {
+			t.Errorf("count push after composite slice Delete = %v (%d messages), want one push of 0", data, n)
+		}
+	})
+}
+
 func TestPredicateDeleteInvalidatesCollectionCounts(t *testing.T) {
 	// Both subscriptions re-run concurrently, so they can land on different
 	// pooled connections; :memory: would give each connection an empty schema.
@@ -5589,6 +5716,57 @@ func TestCleanStorageWithoutExpiredDownloadTokens(t *testing.T) {
 	}
 	if liveCount != 1 {
 		t.Errorf("live download tokens = %d, want 1", liveCount)
+	}
+}
+
+func TestCleanStorageManyExpiredDownloadTokens(t *testing.T) {
+	e := newTestEngine(t)
+	store, err := local.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("create local storage: %v", err)
+	}
+	if err := e.SetStorage(store, ""); err != nil {
+		t.Fatalf("set storage: %v", err)
+	}
+
+	now := time.Date(2026, 12, 6, 19, 23, 40, 0, time.UTC)
+	const expiredCount = 1250
+	tokens := make([]TetherDownloadToken, expiredCount)
+	for i := range tokens {
+		tokens[i] = TetherDownloadToken{
+			Token:     fmt.Sprintf("expired-token-%04d", i),
+			FileID:    "active-file",
+			ExpiresAt: now.Add(-time.Hour),
+		}
+	}
+	if err := e.db.CreateInBatches(&tokens, 250).Error; err != nil {
+		t.Fatalf("seed expired download tokens: %v", err)
+	}
+	if err := e.db.Create(&TetherDownloadToken{
+		Token:     "live-download",
+		FileID:    "active-file",
+		ExpiresAt: now.Add(time.Hour),
+	}).Error; err != nil {
+		t.Fatalf("create live download token: %v", err)
+	}
+
+	var logBuf bytes.Buffer
+	prevLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(prevLogger) })
+
+	e.cleanStorage(now)
+
+	if strings.Contains(logBuf.String(), "failed to snapshot") || strings.Contains(logBuf.String(), "Failed to delete") {
+		t.Errorf("cleanStorage logged errors: %s", logBuf.String())
+	}
+
+	var remaining int64
+	if err := e.db.Model(&TetherDownloadToken{}).Count(&remaining).Error; err != nil {
+		t.Fatalf("count remaining tokens: %v", err)
+	}
+	if remaining != 1 {
+		t.Errorf("remaining download tokens = %d, want 1", remaining)
 	}
 }
 
