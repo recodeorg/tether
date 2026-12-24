@@ -167,46 +167,6 @@ To scale this app horizontally, replace `sqlite.Open("app.db")` with `postgres.O
 
 The [documentation](https://docs.tetherdb.dev) covers authentication, file storage, scheduling, transactions, profiling, deployment, and the full client API.
 
-## Generate TypeScript references
-
-Put `tether.json` in the directory where you start the Go server. Set `typesDir` to the frontend directory that should contain the generated module. Relative paths start at this file.
-
-```json
-{
-  "typesDir": "./frontend/src/types"
-}
-```
-
-Run `go run -tags dev .` after adding or changing schemas. Tether creates the directory and writes `tether.ts` after registrations settle. It compares the generated contents with the existing file so restarting with the same types leaves the file untouched. Without the `dev` tag or without `tether.json`, generation is disabled.
-
-Each public query or mutation with an input or output schema gets a reference. For example, register a query alongside the `sendMessage` mutation above.
-
-```go
-engine.RegisterQuery("messages.getMessages", getMessages,
-    tether.WithInputSchema(schema.Object(schema.Shape{"room": schema.String()})),
-    tether.WithOutputSchema(schema.Array(schema.Object(schema.Shape{
-        "id": schema.Int(), "body": schema.String(),
-    }))),
-)
-```
-
-The React hooks infer the arguments and results from those references.
-
-```tsx
-import { useMutation, useQuery } from "@tetherdb/react"
-import { mutation, query } from "./types/tether"
-
-function useRoom(room: string) {
-  const { data } = useQuery(query.messages.getMessages, { room })
-  const { mutate } = useMutation(mutation.sendMessage)
-  return { messages: data, send: (body: string) => mutate({ room, body }) }
-}
-```
-
-A registration named `getMessages` becomes `query.getMessages`. Dots create nested properties, and queries and mutations can use the same name. For `usePaginatedQuery`, describe the full page in the output schema. The hook infers rows from its `Data` array and provides `StartCursor` and `EndCursor` itself.
-
-A missing input schema allows arbitrary object arguments. A missing output schema gives `unknown`. Output schemas describe the JSON your handler returns and do not validate it at runtime. Internal and completely untyped functions have no generated references. Existing string calls continue to work.
-
 ## Requirements
 
 - Go 1.26 or newer
