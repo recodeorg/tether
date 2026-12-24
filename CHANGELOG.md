@@ -9,7 +9,11 @@
 - `Engine.IntrospectSchema` returns a JSON Schema (draft 2020-12) document describing public queries, mutations, and HTTP actions that have configured input or output schemas
 - `StorageCtx.GetFile` returns a stored file's contents and MIME type to server code, the reverse of `PutFile`. Available in queries, mutations, and HTTP actions. Only active files are found
 - `storage.FileReader` is an optional adapter interface with `OpenFile`, required by `GetFile`. The built-in `local` and `s3` adapters implement it; custom adapters that do not return an error from `GetFile`
-- Engine getters: `Engine.GetAuth`, `Engine.GetDB`, `Engine.GetQueries`, `Engine.GetMutations`, `Engine.GetGuards`, and `Engine.GetCheckOrigin`
+- Engine getters: `Engine.GetDB`, `Engine.GetQueries`, `Engine.GetMutations`, `Engine.GetGuards`, and `Engine.GetCheckOrigin`
+
+### Fixed
+- A minor bug where `cleanStorage` and `StorageHandler` would log SQL lookup errors when there were no download tokens or post-upload hooks to delete/run. This case is now handled gracefully.
+- A bug where `cleanStorage` would throw an SQLITE_MAX_EXPR_DEPTH error when cleaning up a large number of files.
 
 ## [1.4.0] - 2026-10-09
 
