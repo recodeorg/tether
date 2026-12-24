@@ -132,6 +132,7 @@ type Engine struct {
 	queryClock      atomic.Int64
 	tracker         *reactivity.Tracker
 	auth            Auth
+	authNamespaces  map[string]Auth
 	guards          map[string]guard
 	httpActions     []httpAction
 	httpActionsMu   sync.Mutex
@@ -197,8 +198,6 @@ const scheduleLoopInterval = 10 * time.Second
 // not delayed by the polling interval.
 const scheduleLookahead = 15 * time.Second
 
-type defaultAuth struct{}
-
 type contextKey string
 
 const tetherCtxKey contextKey = "tether_query_ctx"
@@ -214,19 +213,6 @@ const (
 	ContextKeyExecutionID traceContextKey = "exec_id"
 	ContextKeyActionName  traceContextKey = "action_name"
 )
-
-func (defaultAuth) VerifyToken(_ context.Context, _ *gorm.DB, _ string) (string, time.Time, error) {
-	return "", time.Time{}, nil
-}
-
-func getIdentity(deps *[]string, authID string) (string, error) {
-	if authID != "" {
-		*deps = append(*deps, "*user_identity:"+authID)
-	} else {
-		*deps = append(*deps, "*user_identity:anonymous")
-	}
-	return authID, nil
-}
 
 // normalizeHandlerResult separates a handler's value from its failure.
 // A non-nil error is the failure. A value that implements error is also a
@@ -292,24 +278,12 @@ func canonicalGuardResult(result any) (any, []byte, error) {
 	return decoded, raw, nil
 }
 
-func (e *Engine) bindGuardAuth(guardCtx *GuardCtx, authID string) {
-	authCtx := &AuthCtx{
-		GetIdentity: func() (string, error) {
-			return getIdentity(&guardCtx.dependencies, authID)
-		},
-	}
-	authCtx.ExecuteGuard = func(name string, params map[string]interface{}) (interface{}, error) {
-		return nil, fmt.Errorf("Guards cannot execute other guards")
-	}
-	guardCtx.Auth = authCtx
-}
-
 func (e *Engine) prepareGuardCtx(params map[string]interface{}, authID, execID, actionName string) *GuardCtx {
 	guardCtx := &GuardCtx{
 		Params:       params,
 		dependencies: []string{},
 	}
-	e.bindGuardAuth(guardCtx, authID)
+	guardCtx.Auth = newAuthCtx(authID, nil, &guardCtx.dependencies)
 	gormCtx := context.WithValue(context.Background(), tetherCtxKey, guardCtx)
 	gormCtx = context.WithValue(gormCtx, ContextKeyExecutionID, execID)
 	gormCtx = context.WithValue(gormCtx, ContextKeyActionName, actionName)
@@ -601,6 +575,7 @@ func NewEngine(db *gorm.DB, options ...EngineOption) (*Engine, error) {
 		queries:         make(map[string]query),
 		tracker:         tracker,
 		auth:            defaultAuth{},
+		authNamespaces:  make(map[string]Auth),
 		guards:          make(map[string]guard),
 		taskToTimer:     make(map[string]*time.Timer),
 		websocketHelper: &reactivity.WebsocketHelper{},
@@ -804,8 +779,9 @@ func (e *Engine) GetCheckOrigin() func(r *http.Request) bool {
 // has been called, and by [Engine.SetStorage] if it is called after close.
 var ErrEngineClosed = errors.New("tether: engine is closed")
 
-// ErrNoCaller is returned by [AuthCtx.GetIdentity] when a query or mutation
-// runs without a caller: scheduled tasks, crons, and calls to
+// ErrNoCaller is returned by [AuthCtx.GetIdentity] and
+// [AuthCtx.GetNamespacedIdentity] when a query or mutation runs without
+// a caller, including scheduled tasks, crons and calls to
 // [Engine.ExecuteQuery] or [Engine.ExecuteMutation].
 var ErrNoCaller = errors.New("tether: no caller")
 
@@ -1736,14 +1712,6 @@ func flattenIN(values []interface{}) []interface{} {
 	return out
 }
 
-// SetAuth sets how clients authenticate. When a client sends a token, the
-// engine passes it to auth.VerifyToken and binds the returned user ID to that
-// connection. Without SetAuth, every token is accepted and the client stays
-// anonymous.
-func (e *Engine) SetAuth(auth Auth) {
-	e.auth = auth
-}
-
 // RegisterMutation registers fn as the mutation name. It panics if name is
 // already registered.
 //
@@ -1797,7 +1765,7 @@ func (e *Engine) RegisterMutation(name string, fn func(ctx *MutationCtx) (any, e
 //   - the primary keys of every row it loads through ctx.DB (automatic);
 //   - collections and tables named with [QueryCtx.TrackCollection] and
 //     [QueryCtx.TrackTable];
-//   - the caller's identity, if it calls ctx.Auth.GetIdentity;
+//   - the caller's identity, if it calls GetIdentity or GetNamespacedIdentity;
 //   - the result of every guard it runs with ctx.Auth.ExecuteGuard.
 //
 // Primary-key tracking cannot see rows inserted after the query ran, so a
@@ -1858,7 +1826,7 @@ func applyOptions(opts []Option) optionConfig {
 //
 // Inside a query the value is cached per user and params, and the guard is
 // re-run when its own dependencies change (tracked the same way as a query's,
-// through ctx.DB, TrackCollection, TrackTable and GetIdentity). If the value
+// through ctx.DB, TrackCollection, TrackTable and identity lookups). If the value
 // changes, the queries that used it re-run. Subscribers whose guards returned
 // the same value can still share one query execution.
 //
@@ -1896,29 +1864,25 @@ func (e *Engine) getActionIdentity(r *http.Request) (string, error) {
 		return "", fmt.Errorf("invalid authorization token")
 	}
 	token = strings.TrimPrefix(token, "Bearer ")
-	userID, _, err := e.auth.VerifyToken(r.Context(), e.db, token)
-	if err != nil {
-		return "", err
-	}
-	return userID, nil
+	authID, _, err := e.verifyToken(r.Context(), token)
+	return authID, err
 }
 
 // HTTPAction returns an HTTP handler that can call guards, queries,
 // mutations, storage, and the scheduler.
 //
 // The request's Authorization header, when present, must be a Bearer token.
-// [Auth.VerifyToken] checks the token, and ctx.Auth.GetIdentity returns that
-// user ID. A request with no Authorization header is anonymous: GetIdentity
-// returns "" and a nil error. A header that is not a Bearer token, or a token
-// VerifyToken rejects, makes GetIdentity return an error and an empty user
-// ID. The handler still runs, so check that error before doing work for the
-// caller.
+// The engine selects the verifier just as it does for WebSocket tokens.
+// Use [AuthCtx.GetIdentity] for the default verifier and
+// [AuthCtx.GetNamespacedIdentity] for a registered namespace. Both return
+// "" and a nil error if the header is missing. A malformed header or rejected
+// token makes both return an empty ID and an error. The handler still runs,
+// so check the error before doing work for the caller.
 //
 // ctx.Auth.ExecuteGuard uses that same identity and a read-only database.
 // ctx.ExecuteMutation and ctx.ExecuteQuery do not. They are
 // [Engine.ExecuteMutation] and [Engine.ExecuteQuery], so the nested run has
-// no caller even when the request does. Without [Engine.SetAuth], every
-// bearer token is accepted and the caller stays anonymous.
+// no caller even when the request does.
 //
 // Mount the returned function like any other HTTP handler:
 //
@@ -1952,42 +1916,13 @@ func (e *Engine) HTTPAction(fn func(ctx *ActionCtx, w http.ResponseWriter, r *ht
 				return
 			}
 		}
-		userID, authErr := e.getActionIdentity(r)
+		authID, authErr := e.getActionIdentity(r)
 		execID := uuid.NewString()
 		traceCtx := context.WithValue(r.Context(), ContextKeyExecutionID, execID)
 		traceCtx = context.WithValue(traceCtx, ContextKeyActionName, "http")
-		authCtx := &AuthCtx{
-			GetIdentity: func() (string, error) {
-				return userID, authErr
-			},
-		}
-		authCtx.ExecuteGuard = func(guardName string, params map[string]interface{}) (interface{}, error) {
-			guardAuth := &AuthCtx{
-				GetIdentity: func() (string, error) {
-					return userID, authErr
-				},
-				ExecuteGuard: func(guardName string, params map[string]interface{}) (interface{}, error) {
-					return nil, fmt.Errorf("guards cannot execute other guards")
-				},
-			}
-			guardCtx := &GuardCtx{
-				DB:     e.readOnlyDB(traceCtx),
-				Auth:   guardAuth,
-				Params: params,
-			}
-			result, err := executeGuard(e, guardCtx, guardName)
-			if err != nil {
-				return nil, err
-			}
-			decoded, _, err := canonicalGuardResult(result)
-			if err != nil {
-				return nil, err
-			}
-			return decoded, nil
-		}
 		actionCtx := &ActionCtx{
 			Params: params,
-			Auth:   authCtx,
+			Auth:   e.requestAuth(traceCtx, authID, authErr),
 			Scheduler: &SchedulerCtx{
 				RunAfter: func(duration time.Duration, functionName string, params map[string]interface{}) (string, error) {
 					return e.scheduleTask(time.Now().Add(duration), functionName, params)
@@ -2667,34 +2602,30 @@ func (e *Engine) runQuery(query string, params map[string]interface{}, subscript
 			return e.denyCapability()
 		},
 	}
-	queryCtx.Auth = &AuthCtx{
-		GetIdentity: func() (string, error) {
-			return getIdentity(&queryCtx.dependencies, authID)
-		},
-		ExecuteGuard: func(guardName string, params map[string]interface{}) (interface{}, error) {
-			paramsJSON, err := json.Marshal(params)
-			paramsHash := strconv.FormatUint(xxhash.Sum64(paramsJSON), 10)
-			guardFingerprint := e.tracker.GetGuardFingerprint(subscription, guardName, paramsHash)
-			if guardFingerprint != "" {
-				return decodeGuardFingerprint(guardName, paramsHash, guardFingerprint)
-			}
-			// First run: execute the guard, attach it as its own subscription,
-			// and store only the result fingerprint on the query so matching
-			// clients can share one batched execution.
-			guardID := uuid.NewString()
-			guardCtx := e.prepareGuardCtx(params, authID, guardID, guardName)
-			result, err := executeGuard(e, guardCtx, guardName)
-			if err != nil {
-				return nil, err
-			}
-			e.tracker.AttachGuardToSubscription(subscription.SubID, guardID, guardName, params, guardCtx.dependencies, auth.AuthEpoch, ts)
-			decoded, resultJSON, err := canonicalGuardResult(result)
-			if err != nil {
-				return nil, err
-			}
-			queryCtx.dependencies = append(queryCtx.dependencies, fmt.Sprintf("*guard_%s_%s:%s", guardName, paramsHash, resultJSON))
-			return decoded, nil
-		},
+	queryCtx.Auth = newAuthCtx(authID, nil, &queryCtx.dependencies)
+	queryCtx.Auth.ExecuteGuard = func(guardName string, params map[string]interface{}) (interface{}, error) {
+		paramsJSON, err := json.Marshal(params)
+		paramsHash := strconv.FormatUint(xxhash.Sum64(paramsJSON), 10)
+		guardFingerprint := e.tracker.GetGuardFingerprint(subscription, guardName, paramsHash)
+		if guardFingerprint != "" {
+			return decodeGuardFingerprint(guardName, paramsHash, guardFingerprint)
+		}
+		// First run: execute the guard, attach it as its own subscription,
+		// and store only the result fingerprint on the query so matching
+		// clients can share one batched execution.
+		guardID := uuid.NewString()
+		guardCtx := e.prepareGuardCtx(params, authID, guardID, guardName)
+		result, err := executeGuard(e, guardCtx, guardName)
+		if err != nil {
+			return nil, err
+		}
+		e.tracker.AttachGuardToSubscription(subscription.SubID, guardID, guardName, params, guardCtx.dependencies, auth.AuthEpoch, ts)
+		decoded, resultJSON, err := canonicalGuardResult(result)
+		if err != nil {
+			return nil, err
+		}
+		queryCtx.dependencies = append(queryCtx.dependencies, fmt.Sprintf("*guard_%s_%s:%s", guardName, paramsHash, resultJSON))
+		return decoded, nil
 	}
 	execID := uuid.NewString()
 
@@ -2757,14 +2688,11 @@ func (e *Engine) executeQuery(query string, params map[string]interface{}, subsc
 // [Engine.ExecuteMutation], [MutationCtx.ExecuteQuery], and
 // [MutationCtx.ExecuteMutation].
 func noCallerAuth() *AuthCtx {
-	return &AuthCtx{
-		GetIdentity: func() (string, error) {
-			return "", ErrNoCaller
-		},
-		ExecuteGuard: func(string, map[string]interface{}) (interface{}, error) {
-			return nil, fmt.Errorf("guards cannot be executed internally")
-		},
+	auth := newAuthCtx("", ErrNoCaller, nil)
+	auth.ExecuteGuard = func(string, map[string]interface{}) (interface{}, error) {
+		return nil, fmt.Errorf("guards cannot be executed internally")
 	}
+	return auth
 }
 
 // ExecuteMutation runs the mutation name with params and returns its result.
@@ -2976,35 +2904,7 @@ func (e *Engine) executeMutation(mutation string, params map[string]interface{},
 	traceCtx = context.WithValue(traceCtx, ContextKeyActionName, mutation)
 	scopedDB := e.db.WithContext(traceCtx)
 
-	authCtx := &AuthCtx{
-		GetIdentity: func() (string, error) { return authID, nil },
-	}
-
-	authCtx.ExecuteGuard = func(guardName string, params map[string]interface{}) (interface{}, error) {
-		// Execute the guard and return the result
-		// Mutations are single-fire, so no caching is needed
-		guardAuth := &AuthCtx{
-			GetIdentity: func() (string, error) { return authID, nil },
-			ExecuteGuard: func(guardName string, params map[string]interface{}) (interface{}, error) {
-				return nil, fmt.Errorf("guards cannot execute other guards")
-			},
-		}
-		guardCtx := &GuardCtx{
-			DB:     e.readOnlyDB(traceCtx),
-			Auth:   guardAuth,
-			Params: params,
-		}
-		result, err := executeGuard(e, guardCtx, guardName)
-		if err != nil {
-			return nil, err
-		}
-		decoded, _, err := canonicalGuardResult(result)
-		if err != nil {
-			return nil, err
-		}
-		return decoded, nil
-	}
-
+	authCtx := e.requestAuth(traceCtx, authID, nil)
 	mutationCtx := &MutationCtx{DB: scopedDB, Profiler: e.Profiler(), Storage: &StorageCtx{
 		GetUploadURL:   e.getUploadURL,
 		GetDownloadURL: e.getDownloadURL,
@@ -3187,7 +3087,7 @@ func (e *Engine) onReceiveMessage(clientID string, msg map[string]interface{}) e
 		}
 		start := time.Now()
 		execID := uuid.NewString()
-		userID, expiresAt, err := e.auth.VerifyToken(e.ctx, e.db, token)
+		authID, expiresAt, err := e.verifyToken(e.ctx, token)
 		e.Profiler().Add(Metric{
 			ID:       execID,
 			Name:     string(MetricTypeAuthentication),
@@ -3201,7 +3101,7 @@ func (e *Engine) onReceiveMessage(clientID string, msg map[string]interface{}) e
 			e.tracker.SendMessage(clientID, []byte(`{"type": "error", "error": "Failed to get user ID"}`))
 			return fmt.Errorf("failed to get user ID: %w", err)
 		}
-		e.rerunSubscriptions(e.tracker.SetAuth(clientID, userID, expiresAt))
+		e.rerunSubscriptions(e.tracker.SetAuth(clientID, authID, expiresAt))
 		if !expiresAt.IsZero() { // 0 is treated as no expiration
 			e.tracker.ArmAuthExpiry(clientID, func() *time.Timer {
 				if e.isClosed() {
@@ -3217,6 +3117,7 @@ func (e *Engine) onReceiveMessage(clientID string, msg map[string]interface{}) e
 				})
 			})
 		}
+		_, userID := splitAuthNamespace(authID)
 		message := map[string]interface{}{"type": "auth", "success": true, "data": map[string]interface{}{"user_id": userID}}
 		messageJSON, err := json.Marshal(message)
 		if err != nil {
