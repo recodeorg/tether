@@ -1,11 +1,12 @@
 ## [Unreleased]
 
 ### Added
+- Servers built with `-tags dev` read `typesDir` from `tether.json` and generate `tether.ts` with typed `query` and `mutation` references for public handlers with schemas. Dots in registered names create nested properties. Unchanged exports leave the file untouched.
 - `Engine.RegisterAuth` selects a verifier by token prefix for WebSocket clients and HTTP actions. `AuthCtx.GetNamespacedIdentity` reads the ID for an exact namespace. Existing `SetAuth` and `GetIdentity` calls use the default namespace.
 - `schema` package validates untrusted values such as query and mutation params. Schemas are built by chaining methods on `schema.String`, `schema.Number`, `schema.Int`, `schema.Bool`, `schema.Literal`, `schema.Enum`, `schema.Any`, `schema.Array`, `schema.Object`, `schema.Record`, and `schema.Union`. `Validate` returns a normalized value—unknown object keys are stripped by default, defaults are filled in, and string transforms such as `Trim` apply—and on failure an `*schema.Error` listing every problem with paths, not only the first
 - `schema.Parse` validates a value and decodes the result into a Go type, including structs with `json` tags. `schema.JSONSchema` exports a schema as a JSON Schema (draft 2020-12) document for clients, documentation, and code generators; `Refine` checks are omitted from the export
 - Object schemas support `Strict`, `Passthrough`, `Strip`, `Extend`, `Pick`, `Omit`, `Partial`, and `Required`. String schemas support format checks (`Email`, `URL`, `UUID`, `Datetime`), bounds, and `Regex`. Every schema supports `Optional`, `Nullable`, `Default`, `Describe`, and `Refine`
-- `Engine.HTTPAction` accepts optional `ActionOption` values. None are defined yet; the parameter is reserved so options can be added without changing the signature
+- `Engine.HTTPAction` accepts optional `ActionOption` values.
 - `WithInputSchema` and `WithOutputSchema` options for `RegisterQuery`, `RegisterMutation`, and `Engine.HTTPAction`. Input schemas validate and normalize incoming params (and JSON request bodies for HTTP actions, while preserving `r.Body` for handlers) before the handler runs; output schemas are stored for introspection and client-side type generation
 - `Engine.IntrospectSchema` returns a JSON Schema (draft 2020-12) document describing public queries, mutations, and HTTP actions that have configured input or output schemas
 - `StorageCtx.GetFile` returns a stored file's contents and MIME type to server code, the reverse of `PutFile`. Available in queries, mutations, and HTTP actions. Only active files are found

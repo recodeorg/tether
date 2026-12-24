@@ -120,6 +120,7 @@ type TetherUploadHook struct {
 // concurrent use and must be called before the engine starts serving
 // requests.
 type Engine struct {
+	clientTypes     clientTypes
 	ctx             context.Context
 	cancel          context.CancelFunc
 	wg              sync.WaitGroup
@@ -558,6 +559,10 @@ type EngineOption func(*engineConfig) error
 // access for queries and guards, so db should not be shared with another
 // engine. It also starts the task scheduler. On PostgreSQL it listens for
 // changes made by other engines.
+//
+// With the dev build tag, NewEngine also reads tether.json from the working
+// directory if present. Its typesDir selects where to generate tether.ts
+// from public query and mutation schemas. Invalid configuration returns an error.
 func NewEngine(db *gorm.DB, options ...EngineOption) (*Engine, error) {
 	tracker := reactivity.NewTracker()
 	dbType := db.Dialector.Name()
@@ -740,6 +745,10 @@ func NewEngine(db *gorm.DB, options ...EngineOption) (*Engine, error) {
 			}
 		}
 	})
+	if err := e.clientTypes.start(); err != nil {
+		e.Close()
+		return nil, err
+	}
 	return e, nil
 }
 
@@ -806,6 +815,7 @@ func (e *Engine) Close() {
 	e.closeMu.Unlock()
 
 	e.cancel()
+	e.clientTypes.close()
 	if e.profiler != nil {
 		e.Profiler().Stop()
 	}
@@ -1750,6 +1760,7 @@ func (e *Engine) RegisterMutation(name string, fn func(ctx *MutationCtx) (any, e
 		}
 	}
 	e.mutations[name] = mutation{Func: handler, Internal: cfg.internal, InputSchema: cfg.inputSchema, OutputSchema: cfg.outputSchema}
+	e.clientTypes.register("mutation", name, cfg)
 	slog.Debug("Registered mutation", "name", name)
 }
 
@@ -1801,6 +1812,7 @@ func (e *Engine) RegisterQuery(name string, fn func(ctx *QueryCtx) (any, error),
 		}
 	}
 	e.queries[name] = query{Func: handler, Internal: cfg.internal, InputSchema: cfg.inputSchema, OutputSchema: cfg.outputSchema}
+	e.clientTypes.register("query", name, cfg)
 	slog.Debug("Registered query", "name", name)
 }
 
