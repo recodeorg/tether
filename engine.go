@@ -775,11 +775,6 @@ func (e *Engine) EphemeralID() string {
 	return e.ephemeralID
 }
 
-// GetAuth returns the current authentication provider function.
-func (e *Engine) GetAuth() Auth {
-	return e.auth
-}
-
 // GetDB returns the underlying GORM database instance.
 func (e *Engine) GetDB() *gorm.DB {
 	return e.db
