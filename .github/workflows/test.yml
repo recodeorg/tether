@@ -34,6 +34,9 @@ jobs:
           mkdir -p test-results
           gotestsum --junitfile test-results/unit-tests.xml -- -race -v ./...
 
+      - name: Test dev build and client type generation
+        run: go test -race -tags dev .
+
       - name: Publish Test Report
         uses: mikepenz/action-junit-report@v4
         if: always() # Ensures report runs even if tests fail
