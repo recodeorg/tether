@@ -11,20 +11,24 @@ import (
 	"gorm.io/gorm"
 )
 
-// AuthCtx gives queries, guards and mutations access to the caller's identity
-// and to guards.
+// AuthCtx gives queries, guards, mutations and HTTP actions access to the
+// caller's identity and to guards.
 type AuthCtx struct {
-	// GetIdentity returns the caller's user ID, or "" for an anonymous
-	// client. In a query or guard, calling it makes the result depend on the
-	// caller's identity: it re-runs when the client's identity changes, and
-	// is shared only with clients of the same identity. An HTTP handler
-	// wrapped with [Engine.HTTPAction] has a caller: the user ID from the
-	// request's bearer token, or "" when that request has no Authorization
-	// header. When there is no caller — a mutation run by the scheduler or a
-	// cron, or a query or mutation run with [Engine.ExecuteQuery] or
-	// [Engine.ExecuteMutation], including one started from an HTTP action —
-	// GetIdentity returns [ErrNoCaller].
+	// GetIdentity returns the user ID verified by [Engine.SetAuth], or ""
+	// for an anonymous caller or a caller from another namespace.
+	// It is equivalent to GetNamespacedIdentity("default_").
 	GetIdentity func() (string, error)
+	// GetNamespacedIdentity returns the unprefixed user ID only when ns
+	// exactly matches the caller's namespace, including the trailing "_"
+	// (for example, "dash@tether_"). A mismatch or anonymous caller returns
+	// "" and a nil error.
+	//
+	// In a query or guard, either identity lookup makes the result depend
+	// on the caller's full identity, including its namespace. Both lookups
+	// return an error for an invalid HTTP bearer token and [ErrNoCaller]
+	// for scheduled tasks, crons and calls to [Engine.ExecuteQuery] or
+	// [Engine.ExecuteMutation].
+	GetNamespacedIdentity func(ns string) (string, error)
 	// ExecuteGuard runs the guard registered as guardName with params and
 	// returns its value. In a query the value is cached and passed through
 	// JSON, so numbers come back as float64 and structs as
@@ -267,16 +271,18 @@ func (c *GuardCtx) TrackTable(tableName string) {
 }
 
 // Auth verifies the tokens clients send to identify themselves. Set it with
-// [Engine.SetAuth].
+// [Engine.SetAuth] or [Engine.RegisterAuth].
 type Auth interface {
-	// VerifyToken checks token and returns the user ID it belongs to and
-	// when that identity expires. At expiresAt the client is told its
-	// identity expired and its subscriptions re-run as anonymous. A zero
-	// expiresAt means the identity does not expire.
-	// Returning a different user ID than the connection had re-runs its
-	// subscriptions as the new user. A non-nil error rejects the token and
-	// leaves the connection's identity unchanged. ctx is cancelled when the
-	// engine shuts down. DB is the engine's database.
+	// VerifyToken receives the token without its registered prefix and
+	// returns the user ID and its expiry. An empty ID is anonymous.
+	// At expiresAt the client is told its identity expired and its
+	// subscriptions re-run as anonymous. A zero expiresAt means the
+	// identity does not expire.
+	//
+	// A change of user ID or namespace re-runs the connection's subscriptions.
+	// A non-nil error rejects the token and leaves the connection's identity
+	// unchanged. ctx is the HTTP request context for actions or the engine
+	// context for WebSocket clients. DB is the engine's database.
 	VerifyToken(ctx context.Context, DB *gorm.DB, token string) (userID string, expiresAt time.Time, err error)
 }
 

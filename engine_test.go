@@ -752,7 +752,7 @@ func TestCloseStopsAuthExpiryTimers(t *testing.T) {
 	if !ok {
 		t.Fatal("client no longer tracked")
 	}
-	if auth.UserID != "temp" {
+	if auth.UserID != "default_temp" {
 		t.Fatalf("auth expiry ran after Close: user = %q", auth.UserID)
 	}
 	if auth.ExpiryTimer == nil {
@@ -2245,6 +2245,9 @@ func TestExecuteMutationAuthHasNoCaller(t *testing.T) {
 		if _, err := ctx.Auth.GetIdentity(); !errors.Is(err, ErrNoCaller) {
 			return nil, fmt.Errorf("GetIdentity error = %v, want ErrNoCaller", err)
 		}
+		if _, err := ctx.Auth.GetNamespacedIdentity("dash@tether_"); !errors.Is(err, ErrNoCaller) {
+			return nil, fmt.Errorf("GetNamespacedIdentity error = %v, want ErrNoCaller", err)
+		}
 		_, err := ctx.Auth.ExecuteGuard("plain", nil)
 		return nil, err
 	})
@@ -2390,6 +2393,9 @@ func TestExecuteQueryAuthHasNoCaller(t *testing.T) {
 	e.RegisterQuery("who", func(ctx *QueryCtx) (any, error) {
 		if _, err := ctx.Auth.GetIdentity(); !errors.Is(err, ErrNoCaller) {
 			return nil, fmt.Errorf("GetIdentity error = %v, want ErrNoCaller", err)
+		}
+		if _, err := ctx.Auth.GetNamespacedIdentity("dash@tether_"); !errors.Is(err, ErrNoCaller) {
+			return nil, fmt.Errorf("GetNamespacedIdentity error = %v, want ErrNoCaller", err)
 		}
 		if _, err := ctx.Auth.ExecuteGuard("plain", nil); err == nil || err.Error() != "guards cannot be executed internally" {
 			return nil, fmt.Errorf("ExecuteGuard error = %v, want guards cannot be executed internally", err)
@@ -2829,8 +2835,8 @@ func TestAuthMapsToTheAuthenticatedClientOnly(t *testing.T) {
 	if !ok {
 		t.Fatalf("bob auth not found")
 	}
-	if aliceAuth.UserID != "alice" {
-		t.Fatalf("alice auth = %+v, want userID alice", aliceAuth)
+	if aliceAuth.UserID != "default_alice" {
+		t.Fatalf("alice auth = %+v, want userID default_alice", aliceAuth)
 	}
 	if bobAuth.UserID != "" {
 		t.Errorf("bob auth leaked alice's identity: %+v", bobAuth)
@@ -2866,8 +2872,8 @@ func TestQueryExposesIdentityOfTheSubscribedClient(t *testing.T) {
 	bob := trackClient(t, e)
 	anon := trackClient(t, e)
 
-	e.tracker.SetAuth(alice.ID, "user-alice", time.Now().Add(time.Hour))
-	e.tracker.SetAuth(bob.ID, "user-bob", time.Now().Add(time.Hour))
+	e.tracker.SetAuth(alice.ID, "default_user-alice", time.Now().Add(time.Hour))
+	e.tracker.SetAuth(bob.ID, "default_user-bob", time.Now().Add(time.Hour))
 
 	e.RegisterQuery("me", func(ctx *QueryCtx) (any, error) {
 		id, err := ctx.Auth.GetIdentity()
@@ -2900,7 +2906,7 @@ func TestQueryExposesIdentityOfTheSubscribedClient(t *testing.T) {
 func TestGetIdentityRegistersPermanentUserTag(t *testing.T) {
 	e := newTestEngine(t)
 	client := trackClient(t, e)
-	e.tracker.SetAuth(client.ID, "user-7", time.Now().Add(time.Hour))
+	e.tracker.SetAuth(client.ID, "default_user-7", time.Now().Add(time.Hour))
 
 	e.RegisterQuery("me", func(ctx *QueryCtx) (any, error) {
 		id, _ := ctx.Auth.GetIdentity()
@@ -2908,8 +2914,8 @@ func TestGetIdentityRegistersPermanentUserTag(t *testing.T) {
 	})
 	sub := subscribe(t, e, client, "me", "me", nil)
 
-	if !hasSubscription(e.tracker.GetSubscriptionsToTag("*user_identity:user-7"), sub.SubID) {
-		t.Fatal("GetIdentity did not register *user_identity:user-7")
+	if !hasSubscription(e.tracker.GetSubscriptionsToTag("*user_identity:default_user-7"), sub.SubID) {
+		t.Fatal("GetIdentity did not register *user_identity:default_user-7")
 	}
 
 	// Permanent tags should survive a later query that does not call GetIdentity.
@@ -2917,7 +2923,7 @@ func TestGetIdentityRegistersPermanentUserTag(t *testing.T) {
 	if _, err := e.executeQuery("me", map[string]interface{}{}, sub); err != nil {
 		t.Fatalf("ExecuteQuery: %v", err)
 	}
-	if !hasSubscription(e.tracker.GetSubscriptionsToTag("*user_identity:user-7"), sub.SubID) {
+	if !hasSubscription(e.tracker.GetSubscriptionsToTag("*user_identity:default_user-7"), sub.SubID) {
 		t.Error("permanent *user_identity tag was dropped on a later execution")
 	}
 }
@@ -2925,7 +2931,7 @@ func TestGetIdentityRegistersPermanentUserTag(t *testing.T) {
 func TestGuardIdentityDoesNotFingerprintTheQuery(t *testing.T) {
 	e := newTestEngine(t)
 	client := trackClient(t, e)
-	e.tracker.SetAuth(client.ID, "user-7", time.Now().Add(time.Hour))
+	e.tracker.SetAuth(client.ID, "default_user-7", time.Now().Add(time.Hour))
 
 	e.RegisterGuard("allow", func(ctx *GuardCtx) (any, error) {
 		id, _ := ctx.Auth.GetIdentity()
@@ -2942,14 +2948,14 @@ func TestGuardIdentityDoesNotFingerprintTheQuery(t *testing.T) {
 	})
 	sub := subscribe(t, e, client, "getMessages", "lobby", nil)
 
-	if hasSubscription(e.tracker.GetSubscriptionsToTag("*user_identity:user-7"), sub.SubID) {
+	if hasSubscription(e.tracker.GetSubscriptionsToTag("*user_identity:default_user-7"), sub.SubID) {
 		t.Fatal("GetIdentity inside a guard tagged the query; matching clients cannot be batched")
 	}
 	if len(sub.LinkedSubIDs) != 1 {
 		t.Fatalf("linked guards = %d, want 1", len(sub.LinkedSubIDs))
 	}
 	guardID := sub.LinkedSubIDs[0]
-	if !hasSubscription(e.tracker.GetSubscriptionsToTag("*user_identity:user-7"), guardID) {
+	if !hasSubscription(e.tracker.GetSubscriptionsToTag("*user_identity:default_user-7"), guardID) {
 		t.Fatal("GetIdentity inside a guard did not register *user_identity on the guard")
 	}
 	if !hasSubscription(e.tracker.GetSubscriptionsToTag("room_members_user_id:user-7"), guardID) {
@@ -2969,8 +2975,8 @@ func TestGuardsBatchQueriesOnInvalidation(t *testing.T) {
 	e := newTestEngine(t)
 	a := trackClient(t, e)
 	b := trackClient(t, e)
-	e.tracker.SetAuth(a.ID, "user-a", time.Now().Add(time.Hour))
-	e.tracker.SetAuth(b.ID, "user-b", time.Now().Add(time.Hour))
+	e.tracker.SetAuth(a.ID, "default_user-a", time.Now().Add(time.Hour))
+	e.tracker.SetAuth(b.ID, "default_user-b", time.Now().Add(time.Hour))
 
 	var guardRuns, queryRuns atomic.Int64
 	e.RegisterGuard("allow", func(ctx *GuardCtx) (any, error) {
@@ -3009,8 +3015,8 @@ func TestInvalidateTagStillBatchesClientsWithTheSameIdentity(t *testing.T) {
 	e := newTestEngine(t)
 	a := trackClient(t, e)
 	b := trackClient(t, e)
-	e.tracker.SetAuth(a.ID, "alice", time.Now().Add(time.Hour))
-	e.tracker.SetAuth(b.ID, "alice", time.Now().Add(time.Hour))
+	e.tracker.SetAuth(a.ID, "default_alice", time.Now().Add(time.Hour))
+	e.tracker.SetAuth(b.ID, "default_alice", time.Now().Add(time.Hour))
 
 	var runs atomic.Int64
 	e.RegisterQuery("me", func(ctx *QueryCtx) (any, error) {
@@ -3043,8 +3049,8 @@ func TestInvalidateTagSplitsBatchWhenQueryBecomesIdentityDependent(t *testing.T)
 	e := newTestEngine(t)
 	alice := trackClient(t, e)
 	bob := trackClient(t, e)
-	e.tracker.SetAuth(alice.ID, "alice", time.Now().Add(time.Hour))
-	e.tracker.SetAuth(bob.ID, "bob", time.Now().Add(time.Hour))
+	e.tracker.SetAuth(alice.ID, "default_alice", time.Now().Add(time.Hour))
+	e.tracker.SetAuth(bob.ID, "default_bob", time.Now().Add(time.Hour))
 
 	var private atomic.Bool
 	e.RegisterQuery("visibility", func(ctx *QueryCtx) (any, error) {
@@ -3087,16 +3093,16 @@ func TestInvalidateTagSplitsBatchWhenQueryBecomesIdentityDependent(t *testing.T)
 	assertPrivate(alice, "private:alice")
 	assertPrivate(bob, "private:bob")
 
-	if !hasSubscription(e.tracker.GetSubscriptionsToTag("*user_identity:alice"), aliceSub.SubID) {
-		t.Error("alice is missing *user_identity:alice")
+	if !hasSubscription(e.tracker.GetSubscriptionsToTag("*user_identity:default_alice"), aliceSub.SubID) {
+		t.Error("alice is missing *user_identity:default_alice")
 	}
-	if hasSubscription(e.tracker.GetSubscriptionsToTag("*user_identity:bob"), aliceSub.SubID) {
+	if hasSubscription(e.tracker.GetSubscriptionsToTag("*user_identity:default_bob"), aliceSub.SubID) {
 		t.Error("alice tracked bob's identity tag")
 	}
-	if !hasSubscription(e.tracker.GetSubscriptionsToTag("*user_identity:bob"), bobSub.SubID) {
-		t.Error("bob is missing *user_identity:bob")
+	if !hasSubscription(e.tracker.GetSubscriptionsToTag("*user_identity:default_bob"), bobSub.SubID) {
+		t.Error("bob is missing *user_identity:default_bob")
 	}
-	if hasSubscription(e.tracker.GetSubscriptionsToTag("*user_identity:alice"), bobSub.SubID) {
+	if hasSubscription(e.tracker.GetSubscriptionsToTag("*user_identity:default_alice"), bobSub.SubID) {
 		t.Error("bob tracked alice's identity tag")
 	}
 }
@@ -3105,7 +3111,7 @@ func TestGuardInvalidationRerunsAttachedQuery(t *testing.T) {
 	e := newTestEngine(t)
 	e.CreateTable(&testRoomMember{})
 	client := trackClient(t, e)
-	e.tracker.SetAuth(client.ID, "user-7", time.Now().Add(time.Hour))
+	e.tracker.SetAuth(client.ID, "default_user-7", time.Now().Add(time.Hour))
 	if err := e.db.Create(&testRoomMember{UserID: "user-7", RoomID: "lobby"}).Error; err != nil {
 		t.Fatalf("seed membership: %v", err)
 	}
@@ -3150,8 +3156,8 @@ func TestGuardPanicOnReevaluationDoesNotStopInvalidation(t *testing.T) {
 	e := newTestEngine(t)
 	panicker := trackClient(t, e)
 	other := trackClient(t, e)
-	e.tracker.SetAuth(panicker.ID, "user-panic", time.Now().Add(time.Hour))
-	e.tracker.SetAuth(other.ID, "user-ok", time.Now().Add(time.Hour))
+	e.tracker.SetAuth(panicker.ID, "default_user-panic", time.Now().Add(time.Hour))
+	e.tracker.SetAuth(other.ID, "default_user-ok", time.Now().Add(time.Hour))
 
 	var panicGuardEvals, okGuardEvals atomic.Int64
 	e.RegisterGuard("role", func(ctx *GuardCtx) (any, error) {
@@ -3203,7 +3209,7 @@ func TestFailedGuardReevaluationRevokesCachedGrant(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newTestEngine(t)
 			client := trackClient(t, e)
-			e.tracker.SetAuth(client.ID, "user-1", time.Now().Add(time.Hour))
+			e.tracker.SetAuth(client.ID, "default_user-1", time.Now().Add(time.Hour))
 
 			var guardEvals atomic.Int64
 			e.RegisterGuard("canRead", func(ctx *GuardCtx) (any, error) {
@@ -3400,7 +3406,7 @@ func TestOutboundFramesIncludeProtocolVersion(t *testing.T) {
 	check("auth failure")
 
 	expiresAt := time.Now().Add(time.Hour)
-	e.tracker.SetAuth(client.ID, "user-1", expiresAt)
+	e.tracker.SetAuth(client.ID, "default_user-1", expiresAt)
 	e.tracker.ExpireAuth(client.ID, expiresAt)
 	check("identity expired")
 }
@@ -3576,7 +3582,7 @@ func TestMutationAuthMatchesTheCallingClient(t *testing.T) {
 	e := newTestEngine(t)
 	authed := trackClient(t, e)
 	anon := trackClient(t, e)
-	e.tracker.SetAuth(authed.ID, "user-1", time.Now().Add(time.Hour))
+	e.tracker.SetAuth(authed.ID, "default_user-1", time.Now().Add(time.Hour))
 
 	type seen struct {
 		id string
@@ -3622,7 +3628,7 @@ func TestAuthExpiryClearsOnlyThatClient(t *testing.T) {
 	if err := e.onReceiveMessage(expiring.ID, map[string]interface{}{"type": "auth", "token": "t"}); err != nil {
 		t.Fatalf("auth expiring client: %v", err)
 	}
-	e.tracker.SetAuth(kept.ID, "kept", time.Now().Add(time.Hour))
+	e.tracker.SetAuth(kept.ID, "default_kept", time.Now().Add(time.Hour))
 
 	if !waitUntil(t, time.Second, func() bool {
 		auth, ok := e.tracker.GetAuth(expiring.ID)
@@ -3633,7 +3639,7 @@ func TestAuthExpiryClearsOnlyThatClient(t *testing.T) {
 	}) {
 		t.Fatal("expired auth was not cleared")
 	}
-	if auth, ok := e.tracker.GetAuth(kept.ID); !ok || auth.UserID != "kept" {
+	if auth, ok := e.tracker.GetAuth(kept.ID); !ok || auth.UserID != "default_kept" {
 		t.Errorf("other client's auth was cleared: %+v", auth)
 	}
 }
@@ -3771,7 +3777,7 @@ func TestTokenRefreshForSameUserKeepsGuardedSubscription(t *testing.T) {
 	}
 	time.Sleep(120 * time.Millisecond)
 
-	if got, _ := e.tracker.GetAuth(client.ID); got.UserID != "alice" {
+	if got, _ := e.tracker.GetAuth(client.ID); got.UserID != "default_alice" {
 		t.Fatalf("first token's expiry cleared the refreshed auth: %+v", got)
 	}
 	e.invalidateTag("table_refresh:mutated")
@@ -3803,8 +3809,8 @@ func TestAuthExpiryRerunsIdentityQuery(t *testing.T) {
 	if !waitForQueryData(t, client, "") {
 		t.Fatal("expiry did not re-run the identity query")
 	}
-	if hasSubscription(e.tracker.GetSubscriptionsToTag("*user_identity:alice"), sub.SubID) {
-		t.Error("stale *user_identity:alice tag survived expiry")
+	if hasSubscription(e.tracker.GetSubscriptionsToTag("*user_identity:default_alice"), sub.SubID) {
+		t.Error("stale *user_identity:default_alice tag survived expiry")
 	}
 }
 
@@ -3914,7 +3920,7 @@ func assertGuardRevoked(t *testing.T, e *Engine, client *reactivity.Client, sub 
 	if !e.tracker.SubscriptionHasTag(sub.SubID, prefix+"false") {
 		t.Error("post-expiry false fingerprint is missing")
 	}
-	if subs := e.tracker.GetSubscriptionsToTag("*user_identity:alice"); len(subs) != 0 {
+	if subs := e.tracker.GetSubscriptionsToTag("*user_identity:default_alice"); len(subs) != 0 {
 		t.Errorf("%d subscriptions still depend on alice's identity after expiry", len(subs))
 	}
 	for i := 0; i < 5; i++ {
@@ -4025,7 +4031,7 @@ func TestTokenRefreshDuringFirstGuardKeepsResult(t *testing.T) {
 func TestConcurrentFirstGuardRunsKeepOneResult(t *testing.T) {
 	e := newTestEngine(t)
 	client := trackClient(t, e)
-	e.tracker.SetAuth(client.ID, "alice", time.Now().Add(time.Hour))
+	e.tracker.SetAuth(client.ID, "default_alice", time.Now().Add(time.Hour))
 
 	releaseCh := make(chan struct{})
 	var releaseOnce sync.Once
@@ -5204,7 +5210,7 @@ func TestPutFileDeniedInQueries(t *testing.T) {
 func TestMutationCtxCanRunMutationsAndQueries(t *testing.T) {
 	e := newTestEngine(t)
 	client := trackClient(t, e)
-	e.tracker.SetAuth(client.ID, "alice", time.Now().Add(time.Hour))
+	e.tracker.SetAuth(client.ID, "default_alice", time.Now().Add(time.Hour))
 
 	var runs atomic.Int64
 	e.RegisterQuery("getMessages", func(ctx *QueryCtx) (any, error) {
