@@ -42,6 +42,8 @@ func TestDevClientTypes(t *testing.T) {
 	e.RegisterMutation("private", nil, input, Internal())
 	e.RegisterQuery("untyped", nil)
 	e.RegisterMutation("untyped", nil)
+	e.RegisterQuery("privateUntyped", nil, Internal())
+	e.RegisterMutation("privateUntyped", nil, Internal())
 	e.RegisterGuard("guard", nil, output)
 
 	// A running server should generate the module without serving a request.
@@ -59,14 +61,16 @@ func TestDevClientTypes(t *testing.T) {
 		`["messages"]: {`,
 		`...queryRef<{ "limit"?: number; "room": string }, unknown>("messages")`,
 		`["getMessages"]: queryRef<{ "limit"?: number; "room": string }, Array<{ "body": string }>>("messages.getMessages")`,
+		`["untyped"]: queryRef<Record<string, unknown>, unknown>("untyped")`,
 		`export const mutation = {`,
 		`["getMessages"]: mutationRef<{ "limit"?: number; "room": string }, boolean>("messages.getMessages")`,
+		`["untyped"]: mutationRef<Record<string, unknown>, unknown>("untyped")`,
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q in:\n%s", want, got)
 		}
 	}
-	for _, hidden := range []string{"private", "untyped", "guard"} {
+	for _, hidden := range []string{"private", "guard"} {
 		if strings.Contains(got, hidden) {
 			t.Errorf("unexpected %q in:\n%s", hidden, got)
 		}
@@ -80,6 +84,8 @@ func TestDevClientTypes(t *testing.T) {
 		t.Fatal(err)
 	}
 	e = newTestEngine(t)
+	e.RegisterMutation("untyped", nil)
+	e.RegisterQuery("untyped", nil)
 	e.RegisterMutation("messages.getMessages", nil, input, WithOutputSchema(schema.Bool()))
 	e.RegisterQuery("getMessages", nil, output)
 	e.RegisterQuery("messages", nil, input)

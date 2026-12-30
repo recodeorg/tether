@@ -48,7 +48,7 @@ func (c *clientTypes) start() error {
 	}
 	c.path = path
 	c.roots = map[string]*typeNode{"query": {}, "mutation": {}}
-	// Also clear stale exports when the last typed handler has been removed.
+	// Also clear stale exports when the last public handler has been removed.
 	c.mu.Lock()
 	c.schedule()
 	c.mu.Unlock()
@@ -56,7 +56,7 @@ func (c *clientTypes) start() error {
 }
 
 func (c *clientTypes) register(kind, name string, cfg optionConfig) {
-	if c.path == "" || cfg.internal || (cfg.inputSchema == nil && cfg.outputSchema == nil) {
+	if c.path == "" || cfg.internal {
 		return
 	}
 	c.mu.Lock()

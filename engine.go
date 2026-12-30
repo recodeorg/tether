@@ -562,7 +562,8 @@ type EngineOption func(*engineConfig) error
 //
 // With the dev build tag, NewEngine also reads tether.json from the working
 // directory if present. Its typesDir selects where to generate tether.ts
-// from public query and mutation schemas. Invalid configuration returns an error.
+// with references for all public queries and mutations. Schemas provide
+// input and output types when present. Invalid configuration returns an error.
 func NewEngine(db *gorm.DB, options ...EngineOption) (*Engine, error) {
 	tracker := reactivity.NewTracker()
 	dbType := db.Dialector.Name()
